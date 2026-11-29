@@ -9,6 +9,15 @@ on:
         description: Upload run artifacts only. Turn off on an existing version tag to create a draft.
         type: boolean
         default: true
+      source_tag:
+        description: Existing version tag on the separately selected product commit.
+        type: string
+      source_commit:
+        description: Full product commit SHA. Use with source_tag to build from earlier main.
+        type: string
+      expected_sha256:
+        description: Optional SHA-256 of the tested archive. A mismatch prevents draft creation.
+        type: string
 
 permissions:
   contents: read
@@ -18,27 +27,38 @@ defaults:
     shell: bash
 
 concurrency:
-  group: compositor-release-${{ github.ref }}
+  group: compositor-release-${{ inputs.source_tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   build:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+          path: tooling
       - name: Select package version
         id: version
         env:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           FORCED: ${{ github.event.forced }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+          test "$(git -C tooling rev-parse HEAD)" = "$GITHUB_SHA"
+          commit="$GITHUB_SHA"
+          if [[ -n "$SOURCE_TAG" || -n "$SOURCE_COMMIT" ]]; then
+            [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+            version="$SOURCE_TAG"
+            commit="$SOURCE_COMMIT"
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
             version="$GITHUB_REF_NAME"
-            if [[ "$FORCED" == true || ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            if [[ "$FORCED" == true ]]; then
               echo "Expected a new or existing version tag without a forced update." >&2
               exit 1
             fi
@@ -48,23 +68,38 @@ jobs:
             echo "Select an existing version tag to create a draft." >&2
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]
+          {
+            echo "version=$version"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.version.outputs.commit }}
+          persist-credentials: false
+          path: source
+      - name: Verify source checkout
+        env:
+          SOURCE_COMMIT: ${{ steps.version.outputs.commit }}
+        run: test "$(git -C source rev-parse HEAD)" = "$SOURCE_COMMIT"
       - name: Install native dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends --yes \
             libegl1 libgbm-dev libinput-dev libseat-dev libudev-dev \
             libwayland-dev libxkbcommon-dev pkg-config
-      - run: cargo build --locked --all-targets
+      - working-directory: tooling
+        run: cargo build --manifest-path ../source/Cargo.toml --locked --all-targets
       - name: Test all targets
+        working-directory: tooling
         env:
           # The Wayland graphics fixtures can stall when run in parallel.
           RUST_TEST_THREADS: '1'
-        run: cargo test --locked --all-targets
+        run: cargo test --manifest-path ../source/Cargo.toml --locked --all-targets
       - name: Package appliance build
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: scripts/package-release.sh "$VERSION"
+        run: tooling/scripts/package-release.sh "$VERSION" dist source
       - name: Upload package and checksums
         uses: actions/upload-artifact@v4
         with:
@@ -92,9 +127,11 @@ jobs:
       - name: Verify the exact tag and create a draft
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.commit }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
         run: |
-          test "$GITHUB_REF_TYPE" = tag
-          tag_ref="refs/tags/$GITHUB_REF_NAME"
+          tag_ref="refs/tags/$VERSION"
           refs=$(git ls-remote --exit-code origin "$tag_ref" "$tag_ref^{}")
           # Annotated tags have a peeled commit ref. Lightweight tags point directly at it.
           tagged_commit=$(awk -v ref="$tag_ref" '
@@ -102,15 +139,26 @@ jobs:
             $2 == ref "^{}" { peeled = $1 }
             END { print (peeled == "" ? direct : peeled) }
           ' <<< "$refs")
-          if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+          if [[ "$tagged_commit" != "$SOURCE_COMMIT" ]]; then
             echo "The remote tag no longer points to the built commit." >&2
             exit 1
           fi
-          (cd dist && sha256sum -c SHA256SUMS)
+          (
+            cd dist
+            archive="surf-ace-compositor-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+            sha256sum -c SHA256SUMS
+            if [[ -n "$EXPECTED_SHA256" ]]; then
+              actual=$(sha256sum "$archive" | cut -d ' ' -f 1)
+              if [[ "$actual" != "$EXPECTED_SHA256" ]]; then
+                echo "The CI archive differs from the appliance-tested package." >&2
+                exit 1
+              fi
+            fi
+          )
           {
-            printf 'Source commit: `%s`\n\n' "$GITHUB_SHA"
+            printf 'Source commit: `%s`\n\n' "$SOURCE_COMMIT"
             cat packaging/release-notes.md
           } > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-            --title "Surf Ace Compositor $GITHUB_REF_NAME" \
+          gh release create "$VERSION" --draft --verify-tag \
+            --title "Surf Ace Compositor $VERSION" \
             --notes-file "$RUNNER_TEMP/release-notes.md" dist/*.tar.gz dist/SHA256SUMS
