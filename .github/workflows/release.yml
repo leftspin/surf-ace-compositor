@@ -1,0 +1,116 @@
+name: Build compositor release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Upload run artifacts only. Turn off on an existing version tag to create a draft.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: compositor-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Select package version
+        id: version
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          FORCED: ${{ github.event.forced }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="$GITHUB_REF_NAME"
+            if [[ "$FORCED" == true || ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+              echo "Expected a new or existing version tag without a forced update." >&2
+              exit 1
+            fi
+          elif [[ "$DRY_RUN" == true ]]; then
+            version="v0.0.0-dry-run.${GITHUB_SHA:0:12}"
+          else
+            echo "Select an existing version tag to create a draft." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            libegl1 libgbm-dev libinput-dev libseat-dev libudev-dev \
+            libwayland-dev libxkbcommon-dev pkg-config
+      - run: cargo build --locked --all-targets
+      - name: Test all targets
+        env:
+          # The Wayland graphics fixtures can stall when run in parallel.
+          RUST_TEST_THREADS: '1'
+        run: cargo test --locked --all-targets
+      - name: Package appliance build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: scripts/package-release.sh "$VERSION"
+      - name: Upload package and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: compositor-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' || !inputs.dry_run
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: compositor-linux-x86_64
+          path: dist
+      - name: Verify the exact tag and create a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          tag_ref="refs/tags/$GITHUB_REF_NAME"
+          refs=$(git ls-remote --exit-code origin "$tag_ref" "$tag_ref^{}")
+          # Annotated tags have a peeled commit ref. Lightweight tags point directly at it.
+          tagged_commit=$(awk -v ref="$tag_ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled == "" ? direct : peeled) }
+          ' <<< "$refs")
+          if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+            echo "The remote tag no longer points to the built commit." >&2
+            exit 1
+          fi
+          (cd dist && sha256sum -c SHA256SUMS)
+          {
+            printf 'Source commit: `%s`\n\n' "$GITHUB_SHA"
+            cat packaging/release-notes.md
+          } > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Surf Ace Compositor $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" dist/*.tar.gz dist/SHA256SUMS

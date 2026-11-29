@@ -1,0 +1,12 @@
+[Unit]
+Description=Surf Ace compositor
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/surf-ace/compositor.env
+ExecStart=%h/.local/libexec/surf-ace-compositor/launch-host-seatd.sh --bin %h/.local/bin/surf-ace-compositor --socket-path /tmp/surf-ace-compositor.sock --main-app-launch-intent-json ${SURF_ACE_MAIN_APP_LAUNCH_INTENT_JSON}
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
